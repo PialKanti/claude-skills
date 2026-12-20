@@ -1,0 +1,7 @@
+# Python packages used by the scripts.
+# Also needed, outside pip: Calibre (ebook-convert, calibre-debug) and Poppler (pdftoppm, pdftotext, pdfinfo, pdfimages).
+beautifulsoup4>=4.12
+lxml>=5.0
+pillow>=10.0
+# Optional: EPUBCheck for the --epub copy (needs Java 11+)
+epubcheck>=5.1

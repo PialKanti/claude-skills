@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Skill run output
+out/
+_work/
+report.json
+
+# Converted books and test PDFs (keep the generated sample)
+*.azw3
+*.mobi
+*.epub
+*.pdf
+!pdf-to-azw3/examples/sample-book.pdf
+
+# Packaged skills (attach these to a GitHub Release instead)
+dist/
+*.skill
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
