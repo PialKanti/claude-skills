@@ -15,7 +15,7 @@ package() {
   rm -f "dist/$skill.skill"
   if command -v zip >/dev/null 2>&1; then
     zip -rq "dist/$skill.skill" "$skill" \
-        -x "$skill/examples/*" "$skill/docs/*" "*/__pycache__/*" "*.pyc" "*/_work/*" "*/out/*"
+        -x "$skill/examples/*" "$skill/docs/*" "$skill/tests/*" "*/__pycache__/*" "*.pyc" "*/_work/*" "*/out/*"
   else
     # No 'zip' (e.g. Git Bash on Windows): use Python's zipfile with the same exclusions.
     local py="" p
@@ -31,7 +31,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for root, dirs, files in os.walk(src):
         rel = os.path.relpath(root, src)
         dirs[:] = sorted(d for d in dirs if d not in skip_dirs
-                         and not (rel == "." and d in ("examples", "docs")))
+                         and not (rel == "." and d in ("examples", "docs", "tests")))
         for f in sorted(files):
             if f.endswith(".pyc"):
                 continue

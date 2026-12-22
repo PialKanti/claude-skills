@@ -1,11 +1,20 @@
 ---
 name: pdf-to-azw3
-description: Convert a PDF ebook into a clean Kindle AZW3 file, validate it and render a Kindle-screen preview. Use when the user wants a PDF turned into AZW3 or a Kindle book, or wants a converted AZW3 checked or previewed.
+description: Convert a PDF ebook into a clean Kindle AZW3 file with correct chapters, a working contents menu and accurate "time left in chapter/book", then validate it and render a Kindle-screen preview. Use when the user wants a PDF turned into AZW3 or a Kindle book, or wants a converted AZW3 checked or previewed.
 ---
 
 # PDF to AZW3
 
-Turns a PDF into a reflowable Kindle AZW3 book, fixes what PDFs leave behind, validates the file and shows how it will look on the device. One script does all of it; this file says how to run it and how to judge the result.
+Turns a PDF into a reflowable Kindle AZW3 book. It repairs what PDFs leave behind, rebuilds the chapter structure so Kindle's navigation and reading-time estimates are right, validates the file and shows how it will look on the device. One script does all of it. This file says how to run it and how to judge the result.
+
+## How Kindle uses the structure
+
+Get this right first, because it is what readers notice:
+- **Time left in chapter** counts to the next entry in the book's contents (the NCX), not to the next heading in the text. Wrong or missing entries make it nonsense. Each extra entry ends a "chapter".
+- **Time left in book** counts to the end of the file, back matter included. Notes, a bibliography and an index count as text still to read. No marker that a calibre-built book can carry tells the Kindle where the story ends.
+- **Start reading** (where a new book opens) comes from the OPF guide's `text` reference, which becomes EXTH record 116 in the AZW3.
+
+The evidence, and what is still unconfirmed, is in `docs/kindle-time-left.md` in the repository.
 
 ## House command
 
@@ -23,33 +32,46 @@ ebook-convert input.pdf output.azw3 \
   --sr1-search "^\s*\d+\s*$" --sr1-replace ""
 ```
 
-`scripts/pdf2azw3.py` keeps every one of these settings but runs them in two passes with a cleanup step in between, because one pass straight from PDF to AZW3 can't repair page-break damage. Three settings behave differently, for reasons found by testing on real books:
+`scripts/pdf2azw3.py` keeps these settings, but runs them in two passes with a cleanup step in between, because one pass straight from PDF to AZW3 can't repair page-break damage. These settings behave differently, for reasons found by testing on real books:
 
-- **`--unwrap-factor 0.45`** is tried first. If more than 15% of paragraphs still look like single PDF lines (ending mid-sentence, with the next starting lowercase), the script retries with 0.3, then 0.2, then 0.1 and keeps the first one that works. At 0.45 a typical book comes out with one paragraph per printed line.
-- **`--remove-paragraph-spacing`** becomes the same rule written as CSS (first-line indent, no gap between paragraphs). Calibre's switch forces the indent onto every paragraph, including contents entries and dedications; the CSS lets those opt out.
-- **`--level1-toc` / `--level2-toc`** are passed as `//h:h1|//h:h2` and `//h:h3`, because the cleanup step turns chapters into h2 and sections into h3. They're only used when the PDF has no table of contents of its own; otherwise the book's own contents is kept.
+- **`--unwrap-factor 0.45`** is tried first. If more than 15% of paragraphs still look like single PDF lines, the script retries with 0.3, 0.2 and then 0.1, and keeps the first that works.
+- **`--remove-paragraph-spacing`** becomes the same rule written as CSS. Calibre's switch forces the indent onto contents entries and dedications too.
+- **`--sr1-search "^\s*\d+\s*$"`** is dropped. It would delete number-only chapter headings ("1", "2"), and in calibre 7 it never matches calibre's markup anyway. The cleanup step removes page numbers and running headers instead, using the PDF's layout. It removes only lines the PDF prints in a page's top or bottom margin, and only when they are page numbers or repeat across pages.
+- **`--level1-toc` / `--level2-toc`** are replaced by a contents the cleanup step writes itself. Every entry points at the chapter or section heading it names, not at a PDF page. Calibre is told to keep it as it is (`--no-chapters-in-toc --max-toc-links 0 --toc-threshold 0`).
 
-Two more choices made the same way:
-- **`--disable-markup-chapter-headings`** is added in the first pass. Calibre's chapter guessing turns plain contents lines into chapter headings and splits the book at them. `cleanup_epub.py` finds chapter openers itself.
-- **Table of contents:** the PDF's own contents (its outline) is kept when it has one. When it doesn't, the script adds `--use-auto-toc`, so the contents is built from the chapter (h2) and section (h3) headings. `report.json` → `toc_source` says which was used.
+Also added:
+- **`--disable-markup-chapter-headings`** in the first pass. Calibre's chapter guessing turns plain contents lines into chapter headings.
+- **`--no-inline-toc`** in the second pass. Calibre 7 otherwise appends a "Table of Contents" page after the last page, which counts towards "time left in book". The "Document Outline" page calibre's PDF reader adds is deleted for the same reason.
+- **The PDF's own outline** is used for the chapter list when it has one that fits the text. Otherwise chapters are found from the PDF's fonts and the text's numbering. `report.json` → `structure.toc_source` says which.
 
 Tell the user about these differences the first time you run the skill.
+
+## What the cleanup step does to the structure
+
+`scripts/cleanup_epub.py` treats the book as one sequence of paragraphs in reading order, across calibre's page-sized files, and then:
+- **Finds chapters.** Labels such as Chapter 1 / One / I, Part, Book, Section, Stave, Letter, Prologue, Epilogue, Introduction, Preface, Foreword, Afterword, Conclusion and Appendix are recognised; the label lists are in `scripts/booklib.py`. Chapters may be number + title, title only, or a bare number. From the PDF layout (`scripts/pdflayout.py`) it uses the font size, bold, centring and where a line sits on the page.
+- **Builds each chapter opener** as one heading: label + title (+ subtitle). It pulls the title in from the next line or file, and splits off text that was glued to it. A first section that follows stays on the same screen as the opener.
+- **Puts one chapter in each file.** Each chapter starts a new screen, and no label or title is left alone on a screen.
+- **Links the printed CONTENTS page**: each line becomes a link to its heading.
+- **Sorts front, main and back matter**, points "start reading" at the first chapter, and counts the words in each.
 
 ## Steps
 
 ### 1. Check the tools
 ```bash
-which ebook-convert pdftoppm pdftotext java || true
+which ebook-convert pdftoppm pdftotext pdftohtml java || true
 python3 -c "import bs4, lxml, PIL" 2>/dev/null || pip install --break-system-packages beautifulsoup4 lxml pillow
 python3 -c "import epubcheck" 2>/dev/null || pip install --break-system-packages epubcheck
 ```
-If `ebook-convert` is missing, install Calibre (`apt-get install -y calibre` after `apt-get update`). EPUBCheck needs Java. If Java is missing, the EPUB check is reported as skipped and everything else still runs.
+If `ebook-convert` is missing, install Calibre (`apt-get install -y calibre` after `apt-get update`). Install Poppler with `apt-get install -y poppler-utils`. Without `pdftohtml` the cleanup step can't see the PDF's fonts, so chapter detection falls back to the text alone. EPUBCheck needs Java. If Java is missing, the EPUB check is reported as skipped and everything else still runs.
 
 ### 2. Look at the PDF first
 Read the first few pages (title, copyright, contents) to get the real **title, author, publisher, publication date and ISBN**, and to see what kind of PDF it is:
 - **Text PDF** (a novel, non-fiction, articles): go ahead.
 - **Scanned PDF** (page images, no selectable text): the script warns about this. Conversion gives page pictures, not reflowable text. Tell the user and offer OCR first, or suggest keeping the PDF.
 - **Comics, manga, heavy layouts, maths textbooks**: tell the user the result will be weak. Comics are better served by a comic tool such as Kindle Comic Converter, and maths-heavy books are often better left as PDF.
+
+Note how the book labels its chapters and whether it has parts or a printed contents page. You'll compare this with the result.
 
 ### 3. Convert
 Work on a copy in the working directory, never the upload itself.
@@ -61,6 +83,7 @@ python3 scripts/pdf2azw3.py "<book.pdf>" --out-dir out \
 ```
 Options:
 - `--device`: `kindle10` (600×800, the default), `kindle11`, `paperwhite4`, `paperwhite5`, `oasis` or `scribe`. Use the user's Kindle if you know it.
+- `--toc-depth`: `chapters` (the default) or `sections`. See "Contents depth" below.
 - `--language`: defaults to `en`.
 - `--unwrap`: changes the starting unwrap factor.
 - `--no-preview`, `--no-cover`: skip those parts. By default, page 1 of the PDF is used as the cover.
@@ -69,8 +92,9 @@ Options:
 Output in `out/`:
 - `<Short Title> - <Author>.azw3`: for USB, or the Kindle's browser over Wi-Fi.
 - `Kindle Preview - <Short Title>.png`: the preview sheet.
-- `report.json`: unwrap attempts, cleanup counts, validation results.
-- `_work/preview_pages/`: each preview screen as its own PNG.
+- `Kindle Preview - <Short Title> - chapters.png`: every chapter opener, plus a few contents jumps.
+- `report.json`: unwrap attempts, cleanup counts, `structure` (see step 6), validation results.
+- `_work/`: the staging EPUB, the fixed EPUB, `headings.json` (every heading found) and each preview screen as a PNG.
 
 File names use only letters, digits, spaces, `.`, `_` and `-`, in the form "Title - Author".
 
@@ -89,30 +113,49 @@ It checks:
 | Title, author, language | present |
 | Cover | cover and library thumbnail embedded |
 | Table of contents | present |
+| Start reading location | set (EXTH 116). WARN if missing |
 | Images | none over 5 MB |
 | File size | under 50 MB |
-| Content check | calibre's book checker finds no errors. IDs calibre invents while reopening an AZW3 are ignored, because they aren't in the file |
+| Content check | calibre's book checker finds no errors. IDs calibre invents while reopening an AZW3 are ignored |
+| Contents entries land on their headings | every NCX entry points exactly at a heading with the same text. FAIL otherwise |
+| Chapter headings carry their titles | no chapter heading is a bare label when the book gives it a title. FAIL otherwise |
+| No screen holding only a label or title | from the start of the text on. WARN |
+| No generated outline or inline contents page | FAIL if one is found |
+| Chapter count matches the outline | WARN when the count differs from the PDF outline's (after merges this step explains) |
+| Words: main text and back matter | INFO: word counts, and the back matter's share |
 | EPUBCheck | only with `--epub`: the EPUB has 0 errors and 0 warnings |
 
 Fix every FAIL before delivering. Explain each WARN to the user, or fix it.
 
 ### 5. Preview: look at it yourself
-Amazon's **Kindle Previewer 3** only runs on Windows and macOS, so here `scripts/preview.py` stands in for it. It lays the book out with calibre at the device's screen size, in greyscale, and picks the cover, title page, contents, first chapter, figures and a text page. It runs inside `pdf2azw3.py`. To run it alone:
+Amazon's **Kindle Previewer 3** only runs on Windows and macOS, so here `scripts/preview.py` stands in for it. It lays the book out with calibre at the device's screen size, in greyscale. It runs inside `pdf2azw3.py`. To run it alone:
 ```bash
-python3 scripts/preview.py "out/<book>.azw3" "out/Kindle Preview - <Title>.png" --device kindle10
+python3 scripts/preview.py "out/<book>.azw3" "out/Kindle Preview - <Title>.png" --device kindle10 \
+  --headings out/_work/headings.json
 ```
-**Open the sheet and the individual screens with the Read tool and actually look at them.** Validation can't see these problems:
+**Open both sheets with the Read tool and actually look at them.** On the chapters sheet, check that:
+- every chapter opens on a new screen with its label and title together, and the text starts below them
+- no screen shows only a label, only a title, or a heading with nothing under it
+- each contents jump lands on its heading
+
+On the main sheet, look for what validation can't see:
 - text still broken into one paragraph per line, or paragraphs split mid-sentence
 - a figure in the middle of a sentence
 - a heading glued to the start of a paragraph
-- contents entries indented, or wrapping badly
 - running headers, footers or page numbers left in the text
-- chapter titles that look like plain text, or chapters that don't start on a new page
 
-If you find something, look at the source paragraph in `out/_work/stage/` and adjust (see Troubleshooting), rebuild, and look again. Only deliver once the screens look right.
+Also open `out/_work/headings.json` and compare the chapter list with the book. Watch for a missing chapter, or a caption or quotation that became a chapter.
+
+If you find something, look at the source paragraph in `out/_work/` and adjust (see Troubleshooting), rebuild, and look again. Only deliver once the screens look right. The preview renderer may leave a section heading at the bottom of a screen even though the CSS asks it to stay with its text. Kindle honours that request, so don't chase it.
 
 ### 6. Deliver
-Send the AZW3 and the preview sheet with SendUserFile. Then tell the user, briefly:
+Send the AZW3 and the preview sheets with SendUserFile. Then tell the user, briefly:
+- **the structure**, from `report.json` → `structure`:
+  - how many parts, chapters and sections were found
+  - where they came from (`toc_source`: the PDF's outline, or detected from the layout)
+  - any `unmatched_toc` entries: outline entries that match no heading and were left out of the contents
+- **where the book opens** (`start_reading`)
+- **the back-matter share** (`back_matter_share`, with `words`). For example: *"Notes and index are 18% of the text after the start, so Kindle's 'time left in book' will read about that much high."* Say it whenever the share is above about 5%.
 - what was fixed (from `report.json` → `cleanup`, in plain words) and which unwrap factor worked
 - the validation result
 - how to put it on the Kindle:
@@ -121,17 +164,30 @@ Send the AZW3 and the preview sheet with SendUserFile. Then tell the user, brief
   - **Wi-Fi without Amazon:** serve the AZW3 from the PC (Calibre's content server, `python -m http.server`, or a small PowerShell script) and download it in the Kindle's web browser.
 - that the preview uses a stand-in font, and that Kindle Previewer 3 on Windows or Mac gives Amazon's own view: open the file and choose *Kindle E-reader*.
 
+## Contents depth (`--toc-depth`)
+
+| | `chapters` (default) | `sections` |
+|---|---|---|
+| Go To menu | parts and chapters | parts, chapters and sections |
+| Time left in chapter | counts to the next chapter | counts to the next section |
+| Section navigation | from the linked printed contents page, or a generated "Contents" page in the front matter when the book prints none | Go To menu |
+
+The default is `chapters` because the available reports say the Kindle counts nested contents entries as chapter boundaries. That would make a section end the "chapter" countdown. The evidence is thin, so the device test in `docs/kindle-time-left.md` is the reference. Use `sections` when the user wants sections in the Go To menu more than an accurate chapter countdown, for example in a reference book. `report.json` → `structure.toc_depth` records the choice.
+
 ## Troubleshooting
 
-| Symptom in the preview | Fix |
+| Symptom | Fix |
 |---|---|
 | Still one paragraph per line | Rerun with `--unwrap 0.2` or `0.1` |
 | Paragraphs run together, or headings merged into the text | Unwrap factor too low. Raise it, for example to `0.35` |
-| Page header or book title repeated through the text | Add `--sr2-search "^\s*<Header Text>\s*$" --sr2-replace ""` to `TEXT_OPTS` in `pdf2azw3.py` for this run |
-| Chapter openers not detected | Add the book's pattern, such as `Chapter One` or `Part 1`, to `LABEL` in `cleanup_epub.py` |
+| Page header or book title repeated through the text | It wasn't in a page margin, or didn't repeat often enough. Check `page_furniture_removed` in `report.json`. Adjust `MARGIN` in `pdflayout.py`, or add `--sr2-search "^\s*<Header Text>\s*$" --sr2-replace ""` to `TEXT_OPTS` in `pdf2azw3.py` for this run |
+| Chapters not detected, or detected in the wrong place | Check `_work/headings.json`. Add the book's label word to `UNIT_WORDS`, or its heading name to `MAIN_NAMES`, `FRONT_NAMES` or `BACK_NAMES`, in `booklib.py`. Detection thresholds are in `detect_headings` in `structure.py` |
+| `structure.outline_rejected` in the report | The PDF's outline listed far fewer chapters than the text has, so chapters were detected instead. Check the count |
+| Entries in `structure.unmatched_toc` | Those outline entries match no heading in the text. Check them against the PDF. Usually the outline is wrong |
+| A caption or quotation became a chapter | It was set in large type. `drop_captions` in `structure.py` removes sentence-like titles between numbered chapters. Extend it if the book needs it |
+| Contents lines not linked | They are listed in `structure.toc_lines_unmatched`. Contents lines are matched by text, and `TOC_LINE` in `structure.py` strips dot leaders and page numbers |
 | Blank cover, or the wrong cover | Use `--no-cover`, or replace `_work/cover.jpg` and rebuild |
-| Index entries run together | Index lines that end in page numbers are kept apart. If an index uses another layout, check `index_line` in `cleanup_epub.py` |
-| A number at the end of a paragraph went missing | Only a number equal to the page that just ended is removed. If a real number was lost, check `page_numbers_removed` in `report.json` and the merge code in `cleanup_epub.py` |
+| Index entries run together | Index lines that end in page numbers are kept apart. If an index uses another layout, check `INDEX_LINE` in `cleanup_epub.py` |
 | Odd symbols for maths or special characters | The PDF's text layer is wrong. Tell the user. This can't be fixed by converting |
 | `ebook-convert` crashes building EPUB 3 (with `--epub`) | Already avoided: the script builds EPUB 2, which Send to Kindle accepts |
 

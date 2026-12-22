@@ -8,7 +8,7 @@ A skill is a folder of instructions (`SKILL.md`) and, optionally, scripts that C
 
 | Skill | What it does |
 |---|---|
-| [pdf-to-azw3](pdf-to-azw3/) | Converts a PDF ebook into a clean Kindle AZW3, repairs page-break damage, validates the file and renders a Kindle-screen preview |
+| [pdf-to-azw3](pdf-to-azw3/) | Converts a PDF ebook into a clean Kindle AZW3 with correct chapters, contents and "time left", repairs page-break damage, validates the file and renders a Kindle-screen preview |
 
 ## Using a skill
 
@@ -34,17 +34,20 @@ claude-skills/
 ├── README.md                 this file
 ├── LICENSE                   MIT
 ├── tools/
-│   └── package-skill.sh      builds dist/<skill>.skill for upload
+│   ├── package-skill.sh      builds dist/<skill>.skill for upload
+│   ├── run-in-docker.sh      runs a command in the Linux test image
+│   └── docker/Dockerfile     that image: Calibre, Poppler, Python, Java
 └── <skill-name>/             one folder per skill
     ├── SKILL.md              instructions Claude follows (required)
     ├── README.md             for people: what it does, how to run it
     ├── requirements.txt      Python packages, if the skill has scripts
     ├── scripts/              code the skill runs
     ├── examples/             sample input for testing
-    └── docs/                 images used by the README
+    ├── tests/                automated tests, if any
+    └── docs/                 images and notes used by the README
 ```
 
-`examples/` and `docs/` stay in the repository but are left out of the packaged `.skill`, so the upload contains only what Claude needs.
+`examples/`, `tests/` and `docs/` stay in the repository but are left out of the packaged `.skill`, so the upload contains only what Claude needs.
 
 ## Adding a new skill
 

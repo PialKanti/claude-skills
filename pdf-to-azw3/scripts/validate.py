@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Validate a Kindle AZW3 (and optionally an EPUB) before it goes on a device.
 
-  python3 validate.py book.azw3 [book.epub]
+  python3 validate.py book.azw3 [book.epub] [--expect-top N]
 
 AZW3 checks (from calibre's MOBI inspector):
   KF8 format (file version 8), no DRM/encryption, CDE type EBOK (shows under
   Books), title, author, language, embedded cover + thumbnail, table of
-  contents, image count/size, file size.
+  contents, start-reading location (EXTH 116), image count/size, file size.
 Content check: the AZW3 is opened back into an EPUB and run through calibre's
   book checker (broken links, bad markup, loose text, missing files).
+Structure check (check_structure.py, on the same EPUB): contents entries on
+  their headings, chapter titles, lone label/title screens, generated pages,
+  chapter count, and the words in front, main and back matter.
 EPUB check: EPUBCheck, the standard validator (what Send to Kindle expects).
 
 Prints a human summary, then one JSON line with the results.
 """
+import argparse
 import glob
 import json
 import os
@@ -24,7 +28,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENV = dict(os.environ, QT_QPA_PLATFORM='offscreen', QTWEBENGINE_CHROMIUM_FLAGS='--no-sandbox')
-OK, WARN, FAIL = 'ok', 'warn', 'fail'
+OK, WARN, FAIL, INFO = 'ok', 'warn', 'fail', 'info'
 
 
 def check_azw3(path):
@@ -60,6 +64,9 @@ def check_azw3(path):
     ncx = get(r'^NCX index: (.+)$')
     res.append(('Table of contents', OK if ncx and 'NULL' not in ncx else WARN,
                 'present' if ncx and 'NULL' not in ncx else 'missing'))
+    start = get(r'StartOffset \(116\): (\d+)')
+    res.append(('Start reading location', OK if start else WARN,
+                f'set (EXTH 116, offset {start})' if start else 'not set: the book opens at the cover'))
     imgs = glob.glob(os.path.join(tmp, 'decompiled_*', 'images', '*'))
     big = [i for i in imgs if os.path.getsize(i) > 5 * 1024 * 1024]
     res.append(('Images', WARN if big else OK,
@@ -91,6 +98,21 @@ def check_content(path, tmp):
     return ('Content check (calibre)', status, detail)
 
 
+def check_structure(tmp, expect_top=None):
+    rt = os.path.join(tmp, 'roundtrip.epub')
+    if not os.path.exists(rt):
+        return [('Structure check', FAIL, 'could not open the book for checking')], None
+    cmd = [sys.executable, os.path.join(HERE, 'check_structure.py'), rt]
+    if expect_top is not None:
+        cmd += ['--expect-top', str(expect_top)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        data = json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        return [('Structure check', FAIL, 'checker did not run: ' + r.stderr[-300:])], None
+    return [(c['check'], c['status'], c['detail']) for c in data['checks']], data
+
+
 def check_epub(path):
     jar = None
     try:
@@ -113,18 +135,27 @@ def check_epub(path):
 
 
 def main():
-    azw3 = sys.argv[1]
-    epub = sys.argv[2] if len(sys.argv) > 2 else None
-    results, tmp = check_azw3(azw3)
-    results.append(check_content(azw3, tmp))
-    if epub:
-        results.append(check_epub(epub))
+    ap = argparse.ArgumentParser()
+    ap.add_argument('azw3')
+    ap.add_argument('epub', nargs='?')
+    ap.add_argument('--expect-top', type=int, help="top-level contents entries expected (from the PDF outline)")
+    a = ap.parse_args()
+    results, tmp = check_azw3(a.azw3)
+    results.append(check_content(a.azw3, tmp))
+    structure, data = check_structure(tmp, a.expect_top)
+    results += structure
+    if a.epub:
+        results.append(check_epub(a.epub))
     shutil.rmtree(tmp, ignore_errors=True)
-    mark = {OK: 'PASS', WARN: 'WARN', FAIL: 'FAIL'}
+    mark = {OK: 'PASS', WARN: 'WARN', FAIL: 'FAIL', INFO: 'INFO'}
     for name, st, detail in results:
         print(f'[{mark[st]}] {name}: {detail}')
     overall = FAIL if any(s == FAIL for _, s, _ in results) else WARN if any(s == WARN for _, s, _ in results) else OK
-    print(json.dumps({'overall': overall, 'checks': [{'check': n, 'status': s, 'detail': d} for n, s, d in results]}))
+    out = {'overall': overall, 'checks': [{'check': n, 'status': s, 'detail': d} for n, s, d in results]}
+    if data:
+        out['words'] = data['words']
+        out['back_matter_share'] = data['back_matter_share']
+    print(json.dumps(out))
 
 
 if __name__ == '__main__':

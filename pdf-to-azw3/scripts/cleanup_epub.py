@@ -1,28 +1,41 @@
-"""Repair what a PDF leaves behind in a Calibre-converted EPUB (unzipped folder).
+"""Repair what a PDF leaves behind in a calibre-converted EPUB (unzipped folder),
+and give it a correct structure.
 
-  python3 cleanup_epub.py <unzipped-epub-dir> [--language en]
+  python3 cleanup_epub.py <unzipped-epub-dir> [--pdf input.pdf] [--language en]
+                          [--toc-depth chapters|sections]
 
-Fixes, in order:
-  - paragraphs split where a PDF page ended (joined back together)
-  - words or whole lines the PDF repeats across a page break (removed)
-  - figures that landed mid-sentence (moved after the whole paragraph)
-  - section headings glued to the start of the next paragraph (split out as h3)
-  - chapter openers ("CHAPTER 3" + title) -> centered h2 that starts a new page
-  - contents entries (no indent), dedication (own page), standalone headings (h3)
-  - loose text outside paragraphs, missing language tags, broken XML declaration
-Prints a JSON line with counts of each fix.
+The book is handled as one sequence of blocks in spine order, across the files
+calibre split it into. In order:
+  - removes calibre's generated "Document Outline" page
+  - removes page numbers and running heads (those the PDF prints in its margins)
+  - splits headings glued to the following text
+  - joins paragraphs split where a PDF page or a calibre file ended, dropping
+    words the PDF repeats across the break, moving figures that landed mid-sentence
+  - finds chapters, Parts and sections (structure.py): from the PDF outline when it
+    has one, otherwise from the PDF's typography and chapter labels
+  - turns each chapter opener (label + title + subtitle) into one h2, sections into h3
+  - links the printed contents page to the headings
+  - classifies front, main and back matter; sets the start-reading location
+  - rewrites the body as one file per chapter, and writes the NCX so that every
+    entry points at its heading
+Prints one JSON line of counts and structure facts (read by pdf2azw3.py).
 """
 import argparse
-import glob
 import json
+import os
 import re
 import sys
 
-import warnings
-from bs4 import BeautifulSoup, NavigableString, XMLParsedAsHTMLWarning
-warnings.filterwarnings('ignore', category=XMLParsedAsHTMLWarning)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from bs4 import BeautifulSoup, NavigableString  # noqa: E402
+
+import structure  # noqa: E402
+from booklib import Book, clean_space  # noqa: E402
 
 END = tuple('.?!:;”"’)…—')
+# "accountability, 129, 135–37": index lines end in page numbers and are never joined
+INDEX_LINE = re.compile(r',\s*\d[\d–-]*\s*n?$')
 
 
 def words(s):
@@ -55,9 +68,8 @@ def drop_leading_words(tag, k):
 
 
 def drop_repeats_inside(p):
-    """Remove an immediately repeated run of 6+ words inside one paragraph."""
-    text = p.get_text()
-    w = words(text)
+    """An immediately repeated run of 6+ words inside one paragraph."""
+    w = words(p.get_text())
     for size in range(min(30, len(w) // 2), 5, -1):
         for i in range(len(w) - 2 * size + 1):
             if w[i:i + size] == w[i + size:i + 2 * size]:
@@ -65,171 +77,137 @@ def drop_repeats_inside(p):
     return None
 
 
-ap = argparse.ArgumentParser()
-ap.add_argument('folder')
-ap.add_argument('--language', default='en')
-args = ap.parse_args()
-
-# Headings come from the book's own table of contents, when the PDF had one.
-ncx_files = glob.glob(args.folder + '/**/*.ncx', recursive=True)
-ncx = open(ncx_files[0], encoding='utf-8').read() if ncx_files else ''
-HEADS = sorted({h.strip() for h in re.findall(r'<text>([^<]+)</text>', ncx) if 4 < len(h.strip()) < 90},
-               key=len, reverse=True)
-HEADS = [BeautifulSoup(h, 'lxml').get_text() for h in HEADS]
-
-stats = {'merged': 0, 'overlap_removed': 0, 'inner_repeats': 0, 'headings_split': 0}
-seen_chapter = False   # becomes True at the first chapter opener; carries across files
-html_files = sorted(set(glob.glob(args.folder + '/**/*.html', recursive=True)) |
-                    set(glob.glob(args.folder + '/**/*.xhtml', recursive=True)))
-for f in html_files:
-    soup = BeautifulSoup(open(f, encoding='utf-8').read(), 'lxml')
-    def is_figure(el):
-        return el.name == 'p' and not el.get_text().strip() and el.find('img') is not None
-
-    ps = [p for p in soup.find_all('p') if not is_figure(p)]
+def merge_page_breaks(book, display, stats):
+    """Join paragraphs split at a page break or a calibre file split. Works on the
+    whole spine-ordered sequence, so the two halves may be in different files."""
+    seq = structure.Seq(book)
+    ps = [e for e in seq.els if not structure.is_figure(e)]
+    figs_between = {}
+    last = None
+    for e in seq.els:
+        if structure.is_figure(e):
+            if last is not None:
+                figs_between[id(last)] = figs_between.get(id(last), 0) + 1
+        else:
+            last = e
     i = 0
     while i < len(ps) - 1:
         a, b = ps[i], ps[i + 1]
-        at, bt = a.get_text().strip(), b.get_text().strip()
+        if a.name != 'p' or b.name != 'p' or id(a) in display or id(b) in display:
+            i += 1
+            continue
+        at, bt = clean_space(a.get_text()), clean_space(b.get_text())
         k = overlap(at, bt) if at and bt else 0
         continues = bt[:1].islower() or k >= 2 or (bt[:1] in '“‘"\'(' and len(at) > 100)
-        # b must follow a directly, or with only figures in between
-        nxt, figs = a.find_next_sibling(), 0
-        while nxt is not None and nxt is not b and is_figure(nxt):
-            nxt, figs = nxt.find_next_sibling(), figs + 1
-        index_line = re.search(r',\s*\d[\d–-]*\s*n?$', at)   # "accountability, 129, 135–37"
-        if len(at) > 30 and bt and not at.endswith(END) and continues and nxt is b and not index_line:
+        if len(at) > 30 and bt and not at.endswith(END) and continues and not INDEX_LINE.search(at) \
+                and not b.find('a', href=True) and not a.find('a', href=True):
             if k:
                 drop_leading_words(b, k)
-                stats['overlap_removed'] += 1
-            m = re.search(r'\s(\d{1,4})$', at)
-            if m and bt[:1].islower():
-                # "...taught him more 4" + "than either": strip the 4 only when it is the
-                # number of the page that just ended (calibre marks page starts as <a id="pN">)
-                anchor = None
-                for el in [a.find_next_sibling()] + [b]:
-                    if el is not None:
-                        anchor = el.find('a', id=re.compile(r'^p\d+$'))
-                        if anchor:
-                            break
-                if anchor and int(m.group(1)) == int(anchor['id'][1:]) - 1:
-                    for node in reversed(list(a.descendants)):
-                        if isinstance(node, NavigableString) and node.strip():
-                            node.replace_with(re.sub(r'\s\d{1,4}\s*$', '', str(node)))
-                            break
-                    stats['page_numbers_removed'] = stats.get('page_numbers_removed', 0) + 1
+                stats['overlap_removed'] = stats.get('overlap_removed', 0) + 1
             if not at.endswith('-'):
                 a.append(' ')
             for child in list(b.contents):
                 a.append(child.extract())
             b.decompose()
             ps.pop(i + 1)
-            stats['merged'] += 1
-            if figs:
-                stats['figures_moved_after_paragraph'] = stats.get('figures_moved_after_paragraph', 0) + figs
+            stats['merged'] = stats.get('merged', 0) + 1
+            if figs_between.get(id(a)):
+                stats['figures_moved_after_paragraph'] = stats.get('figures_moved_after_paragraph', 0) + \
+                    figs_between.pop(id(a))
             continue  # the merged paragraph may continue onto the next page too
         i += 1
-    for p in soup.find_all('p'):
-        t = p.get_text().strip()
-        for h in HEADS:
-            rest = t[len(h):].lstrip()
-            if t.startswith(h + ' ') and len(rest) > 40 and rest[:1] in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ“"‘':
-                head = soup.new_tag('h3')
-                head.string = h
-                p.insert_before(head)
-                drop_leading_words(p, len(h.split()))
-                stats['headings_split'] += 1
-                break
-    # Chapter openers: "CHAPTER 3" + title line -> one centered h2 starting a new page
-    LABEL = re.compile(r'^(CONTENTS|CHAPTER \d+|CHAPTER [IVXLC]+|PART \w+|PROLOGUE|EPILOGUE|PREFACE|FOREWORD|'
-                       r'INTRODUCTION|CONCLUSION|AFTERWORD|ACKNOWLEDGMENTS|ACKNOWLEDGEMENTS|NOTES|INDEX|'
-                       r'BIBLIOGRAPHY|SELECTED BIBLIOGRAPHY.*)$', re.I)
-    for p in soup.find_all('p'):
-        t = p.get_text().strip()
-        if not LABEL.match(t) or p.find('a', href=True):
-            continue
-        h2 = soup.new_tag('h2')
-        for child in list(p.contents):
-            h2.append(child.extract())
-        nxt = p.find_next_sibling('p')
-        if nxt is not None and not re.match(r'^(ACKNOWLEDGE?MENTS|NOTES|INDEX|CONTENTS)$', t, re.I):
-            nt = nxt.get_text().strip()
-            if 0 < len(nt) < 90 and not nxt.find('a', href=True):
-                h2.append(soup.new_tag('br'))
-                span = soup.new_tag('span', attrs={'class': 'ctitle'})
-                for child in list(nxt.contents):
-                    span.append(child.extract())
-                h2.append(span)
-                nxt.decompose()
-        p.replace_with(h2)
-        stats['chapters'] = stats.get('chapters', 0) + 1
-        if not re.match(r'^CONTENTS$', t, re.I):
-            seen_chapter = True
-    # Contents written as plain lines (no links): every short line after the
-    # CONTENTS heading, up to the next heading, is a contents entry
-    for h in soup.find_all('h2'):
-        if h.get_text().strip().upper() != 'CONTENTS':
-            continue
-        sib = h.find_next_sibling()
-        while sib is not None and sib.name not in ('h1', 'h2'):
-            if sib.name == 'p' and 0 < len(sib.get_text().strip()) < 120:
-                sib['class'] = 'tocentry'
-                stats['toc_lines'] = stats.get('toc_lines', 0) + 1
-            sib = sib.find_next_sibling()
-    # Bold-only short lines inside chapters are section headings
-    for p in soup.find_all('p'):
-        if not seen_chapter and not p.find_previous('h2'):
-            continue
-        t = p.get_text().strip()
-        bold = ''.join(b.get_text() for b in p.find_all(['b', 'strong'])).strip()
-        if t and bold == t and len(t) < 90 and not t.endswith(('.', ',', ':', ';')) \
-                and p.get('class') != 'tocentry' and not p.find('a', href=True):
-            p.name = 'h3'
-            p.attrs = {}
-            stats['headings_marked'] = stats.get('headings_marked', 0) + 1
-    # Contents entries (a paragraph that is just one link): no first-line indent
-    for p in soup.find_all('p'):
-        links = p.find_all('a', href=True)
-        if len(links) == 1 and links[0].get_text().strip() == p.get_text().strip() and p.get_text().strip():
-            p['class'] = 'tocentry'
-    # A dedication ("To ...", italic, alone) starts its own page
-    for p in soup.find_all('p'):
-        t = p.get_text().strip()
-        if re.match(r'^(To|For) ', t) and len(t) < 120 and p.find('i') and p.find('i').get_text().strip() == t:
-            p['class'] = 'dedication'
-    # Section headings that stand alone in the body -> h3
-    headset = set(HEADS)
-    for p in soup.find_all('p'):
-        if p.get_text().strip() in headset and not p.find('a', href=True):
-            p.name = 'h3'
-            p.attrs = {}
-            stats['headings_marked'] = stats.get('headings_marked', 0) + 1
-    for p in soup.find_all('p'):
-        rep = drop_repeats_inside(p)
-        if rep:
-            html = str(p)
-            fixed = html.replace(rep + ' ' + rep, rep, 1)
-            if fixed != html:
-                p.replace_with(BeautifulSoup(fixed, 'lxml').p)
-                stats['inner_repeats'] += 1
-    # Wrap any loose text sitting directly in <body> in a paragraph
-    if soup.body:
-        for n in list(soup.body.children):
-            if isinstance(n, NavigableString) and n.strip():
-                p = soup.new_tag('p', attrs={'class': 'calibre1'})
-                n.replace_with(p)
-                p.append(NavigableString(str(n).strip()))
-                stats['loose_text_wrapped'] = stats.get('loose_text_wrapped', 0) + 1
-    if soup.html:
-        soup.html['lang'] = args.language
-        soup.html['xml:lang'] = args.language
-    if soup.title and soup.title.string:
-        # drop download-site suffixes such as " - SomeSite.com"
-        soup.title.string = re.sub(r'\s*-\s*[\w-]+\.(com|org|net)\s*$', '', soup.title.string)
-    for c in soup.find_all(string=lambda t: t.__class__.__name__ == 'Comment' and t.strip().startswith('?xml')):
-        c.extract()
-    out = str(soup)
-    if not out.lstrip().startswith('<?xml'):
-        out = "<?xml version='1.0' encoding='utf-8'?>\n" + out
-    open(f, 'w', encoding='utf-8').write(out)
-print(json.dumps(stats))
+
+
+def small_repairs(book, stats, first_main=None):
+    in_front = first_main is not None
+    for d in book.docs:
+        soup = d.soup
+        for p in soup.find_all(['p', 'h1', 'h2']):
+            if first_main is not None and p is first_main.el:
+                in_front = False
+            if p.name != 'p':
+                continue
+            # a paragraph that is just one link: a contents entry, no first-line indent
+            links = p.find_all('a', href=True)
+            t = clean_space(p.get_text())
+            if len(links) == 1 and clean_space(links[0].get_text()) == t and t and 'tocentry' not in p.get('class', []):
+                p['class'] = 'tocentry'
+            # a dedication ("To …", italic, alone, before the text starts) gets its own page
+            if in_front and re.match(r'^(To|For) ', t) and len(t) < 120 and p.find('i') and \
+                    clean_space(p.find('i').get_text()) == t:
+                p['class'] = 'dedication'
+            rep = drop_repeats_inside(p)
+            if rep:
+                html = str(p)
+                fixed = html.replace(rep + ' ' + rep, rep, 1)
+                if fixed != html:
+                    p.replace_with(BeautifulSoup(fixed, 'lxml').p)
+                    stats['inner_repeats'] = stats.get('inner_repeats', 0) + 1
+        if soup.body:
+            for n in list(soup.body.children):
+                if isinstance(n, NavigableString) and n.strip():
+                    p = soup.new_tag('p', attrs={'class': 'calibre1'})
+                    n.replace_with(p)
+                    p.append(NavigableString(str(n).strip()))
+                    stats['loose_text_wrapped'] = stats.get('loose_text_wrapped', 0) + 1
+        if soup.title and soup.title.string:
+            # drop download-site suffixes such as " - SomeSite.com"
+            soup.title.string = re.sub(r'\s*-\s*[\w-]+\.(com|org|net)\s*$', '', soup.title.string)
+
+
+def drop_empty(book):
+    """Empty paragraphs left by the repairs (ids moved to the next block)."""
+    for d in book.docs:
+        for p in d.soup.find_all('p'):
+            if not clean_space(p.get_text()) and not p.find(['img', 'svg', 'br']):
+                if p.find(id=True) or p.get('id'):
+                    continue
+                p.decompose()
+
+
+def run(folder, pdf=None, language='en', toc_depth='chapters'):
+    stats = {}
+    book = Book(folder)
+    layout = None
+    if pdf:
+        try:
+            from pdflayout import Layout
+            layout = Layout(pdf)
+            stats['body_font_size'] = layout.body_size
+        except (OSError, FileNotFoundError) as e:
+            stats['layout_error'] = str(e)
+    structure.remove_generated(book, stats)
+    structure.demote_calibre_headings(book, stats)
+    structure.strip_page_numbers(book, layout, stats)
+    display = structure.split_glued_runs(book, layout, stats)
+    merge_page_breaks(book, display, stats)
+    drop_empty(book)
+    headings, nav, first_main = structure.build_structure(book, layout, display, stats, toc_depth)
+    small_repairs(book, stats, first_main)
+    counts, share = structure.word_counts(book, headings)
+    stats['words'] = counts
+    stats['back_matter_share'] = share
+    id_file = book.rechunk() or {}
+    ncx_dir = os.path.dirname(book.ncx_href or '')
+    rel = {k: os.path.relpath(v, ncx_dir or '.').replace(os.sep, '/') for k, v in id_file.items()}
+    entries = structure.ncx_entries(nav, rel, '')
+    book.write_ncx(entries, book.title())
+    if first_main is not None and first_main.id in id_file:
+        book.set_guide('text', f'{id_file[first_main.id]}#{first_main.id}', 'Start')
+    book.save(language)
+    stats['files'] = len(book.docs)
+    return stats
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('folder')
+    ap.add_argument('--pdf')
+    ap.add_argument('--language', default='en')
+    ap.add_argument('--toc-depth', default='chapters', choices=['chapters', 'sections'])
+    a = ap.parse_args()
+    print(json.dumps(run(a.folder, a.pdf, a.language, a.toc_depth)))
+
+
+if __name__ == '__main__':
+    main()

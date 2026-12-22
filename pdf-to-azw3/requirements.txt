@@ -5,3 +5,5 @@ lxml>=5.0
 pillow>=10.0
 # Optional: EPUBCheck for the --epub copy (needs Java 11+)
 epubcheck>=5.1
+# Development only: tests (fixture PDFs) and the sample book
+# pytest>=8  reportlab>=4  matplotlib>=3.8

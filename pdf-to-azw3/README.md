@@ -13,16 +13,23 @@ Converting a PDF straight to AZW3 with one `ebook-convert` command often gives a
 - figures land in the middle of a sentence
 - section headings get glued to the start of the next paragraph
 - chapter titles look like plain text, and contents entries are indented like body text
+- the contents menu points at PDF pages instead of chapters, a chapter's label and title end up on separate screens, and generated pages are added after the last page. Kindle's "time left in chapter" and "time left in book" are then wrong
 
 This skill keeps a standard set of `ebook-convert` options but splits the work into two passes, with a cleanup step in between that repairs those problems. It then checks the file and shows sample screens, so problems are found before the book reaches the Kindle.
 
 ## What it does
 
-1. **Converts the PDF to an intermediate EPUB** using the text options: heuristics, smart punctuation, page-number removal, and an unwrap factor of 0.45. If more than 15% of paragraphs still look like single printed lines, it retries with 0.3, 0.2 and then 0.1, and keeps the first that works. Calibre's own chapter guessing is turned off, because it turns contents lines into chapter breaks; the cleanup step finds chapters instead.
-2. **Cleans up** the EPUB with `cleanup_epub.py`.
-3. **Builds the AZW3** using the layout options: the `kindle` output profile, 5pt margins, the book's details, and page 1 of the PDF as the cover. It keeps the PDF's own table of contents; if the PDF has none, it builds one from the chapter and section headings.
-4. **Validates** the AZW3 with `validate.py`: format, DRM, book type, details, cover, table of contents, images, size, and calibre's content checker.
-5. **Renders a preview** with `preview.py`: sample screens at the Kindle's exact resolution, in greyscale.
+1. **Converts the PDF to an intermediate EPUB** using the text options: heuristics, smart punctuation, and an unwrap factor of 0.45. If more than 15% of paragraphs still look like single printed lines, it retries with 0.3, 0.2 and then 0.1, and keeps the first that works. Calibre's own chapter guessing is turned off, because it turns contents lines into chapter breaks; the cleanup step finds chapters instead.
+2. **Cleans up** the EPUB with `cleanup_epub.py`, treating the book as one sequence in reading order:
+   - removes page numbers and running headers, using the PDF's layout (`pdftohtml`)
+   - joins paragraphs split at page breaks, and moves figures out of sentences
+   - finds parts, chapters and sections, from the PDF's outline when it has a usable one, otherwise from fonts and numbering
+   - makes each chapter opener one heading (label + title), one chapter per file
+   - writes the contents (NCX) with every entry on its heading, and links the printed contents page
+   - sorts front, main and back matter, and sets the start-reading location
+3. **Builds the AZW3** using the layout options: the `kindle` output profile, 5pt margins, the book's details, and page 1 of the PDF as the cover. Calibre is told to keep the contents as written and not to add its own contents page.
+4. **Validates** the AZW3 with `validate.py`: format, DRM, book type, details, cover, contents, start reading, images, size, calibre's content checker, and structure checks (`check_structure.py`).
+5. **Renders a preview** with `preview.py`: sample screens at the Kindle's exact resolution, in greyscale, plus a second sheet with every chapter opener and a few contents jumps.
 
 ## Use it in Claude
 
@@ -47,7 +54,7 @@ Claude installs the tools it needs, runs the conversion, looks at the preview sc
 |---|---|---|
 | Python 3.9+ | the scripts | python.org |
 | [Calibre](https://calibre-ebook.com) | `ebook-convert`, `calibre-debug` | `sudo apt install calibre`, or the installer on Windows and macOS |
-| Poppler | `pdftoppm`, `pdftotext`, `pdfinfo`, `pdfimages` | `sudo apt install poppler-utils`, `brew install poppler`, or Poppler for Windows |
+| Poppler | `pdftoppm`, `pdftotext`, `pdftohtml`, `pdfinfo`, `pdfimages` | `sudo apt install poppler-utils`, `brew install poppler`, or Poppler for Windows |
 | Python packages | HTML cleanup, preview images | `pip install -r requirements.txt` |
 | Java (optional) | EPUBCheck, only with `--epub` | any JRE 11+ |
 
@@ -76,6 +83,7 @@ Only the PDF path is required. Without `--title` and `--author`, the details are
 | `--device` | `kindle10` | Preview size: `kindle10`, `kindle11`, `paperwhite4`, `paperwhite5`, `oasis`, `scribe` |
 | `--epub` | off | Also build an EPUB 2 copy for Send to Kindle, which rejects AZW3 |
 | `--no-cover` | off | Don't use page 1 of the PDF as the cover |
+| `--toc-depth` | `chapters` | `chapters`: the contents menu lists parts and chapters, so "time left in chapter" counts to the next chapter. `sections`: sections are listed too, and each one ends the chapter countdown. See [SKILL.md](SKILL.md) |
 | `--no-preview` | off | Skip the preview, which is the slowest step |
 
 ### Output
@@ -84,8 +92,9 @@ Only the PDF path is required. Without `--title` and `--author`, the details are
 out/
 ├── Title - Author.azw3              the Kindle book
 ├── Kindle Preview - Title.png       preview sheet
-├── report.json                      unwrap attempts, cleanup counts, validation results
-└── _work/                           intermediate files and single preview screens
+├── Kindle Preview - Title - chapters.png   every chapter opener and a few contents jumps
+├── report.json                      unwrap attempts, cleanup counts, structure, validation results
+└── _work/                           intermediate files, headings.json, single preview screens
 ```
 
 ### Validation checks
@@ -98,10 +107,19 @@ out/
 | Title, author, language | present |
 | Cover | cover and library thumbnail embedded |
 | Table of contents | present |
+| Start reading location | set (EXTH 116) |
 | Images | none over 5 MB |
 | File size | under 50 MB |
 | Content check | calibre's book checker finds no errors |
+| Contents entries land on their headings | every contents entry points exactly at its heading |
+| Chapter headings carry their titles | no bare "Chapter 4" when the chapter has a title |
+| No screen holding only a label or title | warning only |
+| No generated outline or inline contents page | calibre's extra pages are gone |
+| Chapter count matches the outline | warning only |
+| Words | front, main and back matter, and the back matter's share |
 | EPUBCheck | with `--epub` only: 0 errors and 0 warnings |
+
+`report.json` → `structure` gives the chapter and section counts, outline entries that matched no heading, the start-reading location and the word counts. Kindle's "time left in book" counts back matter (notes, index) as text still to read, so a large back-matter share makes it read high.
 
 ## Putting the book on a Kindle
 
@@ -122,13 +140,20 @@ out/
 |---|---|
 | `SKILL.md` | Instructions Claude follows when the skill is used |
 | `scripts/pdf2azw3.py` | Runs the whole pipeline |
-| `scripts/cleanup_epub.py` | Repairs page-break damage, figures, headings, chapter openers |
+| `scripts/cleanup_epub.py` | Repairs page-break damage and figures, then calls `structure.py` |
+| `scripts/structure.py` | Chapters, openers, contents (NCX), printed-contents links, front/back matter |
+| `scripts/booklib.py` | Text normaliser, chapter-label patterns, EPUB reading and writing |
+| `scripts/pdflayout.py` | Reads fonts and positions from the PDF (`pdftohtml -xml`) |
 | `scripts/validate.py` | Checks the AZW3 (and the EPUB with `--epub`) |
 | `scripts/check_book.py` | Runs calibre's content checker; called by `validate.py` |
-| `scripts/preview.py` | Renders the Kindle preview sheet |
+| `scripts/check_structure.py` | Structure checks; called by `validate.py` |
+| `scripts/preview.py` | Renders the Kindle preview sheets |
 | `requirements.txt` | Python packages |
+| `CHANGELOG.md` | Changes by version |
 | `examples/make_sample_pdf.py` | Builds `examples/sample-book.pdf`, a short original book for testing |
+| `tests/` | Unit tests, fixture PDFs, the Kindle probe books and a Gutenberg smoke test (not packaged) |
 | `docs/preview-example.png` | The preview image in this README |
+| `docs/kindle-time-left.md` | Evidence on how Kindle computes "time left", and the device test |
 
 ## Try it on the sample
 
@@ -138,5 +163,16 @@ python3 scripts/pdf2azw3.py examples/sample-book.pdf --out-dir out
 ```
 
 The sample is a short original book with a contents page, chapters, section headings, a figure and page numbers. The preview at the top of this page was made from it. To rebuild it, run `pip install reportlab matplotlib` and then `python3 examples/make_sample_pdf.py`.
+
+## Tests
+
+The tests need Calibre and Poppler, so the simplest way to run them is the repository's Docker image:
+
+```bash
+tools/run-in-docker.sh python3 -m pytest pdf-to-azw3/tests -q      # from the repository root
+tools/run-in-docker.sh bash pdf-to-azw3/tests/smoke/gutenberg.sh    # downloads 3 public-domain books
+```
+
+The end-to-end tests build five fixture PDFs with reportlab (outline with nested sections, title-only chapters without an outline, Roman-numbered parts, "Chapter One" words with front and back matter, number-only chapters) and check each conversion's structure. Locally, install `pytest` and `reportlab` too.
 
 Only convert books you own, for your own reading.
