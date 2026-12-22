@@ -14,7 +14,18 @@ Get this right first, because it is what readers notice:
 - **Time left in book** counts to the end of the file, back matter included. Notes, a bibliography and an index count as text still to read. No marker that a calibre-built book can carry tells the Kindle where the story ends.
 - **Start reading** (where a new book opens) comes from the OPF guide's `text` reference, which becomes EXTH record 116 in the AZW3.
 
-The evidence, and what is still unconfirmed, is in `docs/kindle-time-left.md` in the repository.
+How sure this is:
+
+| Rule | Evidence |
+|---|---|
+| The chapter countdown ends at the next contents entry | One expert's hedged statement on MobileRead (2020) and user reports. Amazon documents nothing |
+| Nested entries (sections) count too | One user report from a 2013 Paperwhite. **Not confirmed on a current Kindle**, which is why the default is `--toc-depth chapters` |
+| Without contents entries, "time left in chapter" is greyed out | Several user reports |
+| The guide's `text` reference becomes EXTH 116 | Checked in the built files |
+| No end-of-book marker is possible | None is documented, and calibre drops `linear="no"` from back-matter files (checked) |
+| calibre adds contents pages after the last page | Checked. The script turns this off |
+
+Don't promise the user exact times. Kindle also learns the reader's own speed.
 
 ## House command
 
@@ -36,13 +47,13 @@ ebook-convert input.pdf output.azw3 \
 
 - **`--unwrap-factor 0.45`** is tried first. If more than 15% of paragraphs still look like single PDF lines, the script retries with 0.3, 0.2 and then 0.1, and keeps the first that works.
 - **`--remove-paragraph-spacing`** becomes the same rule written as CSS. Calibre's switch forces the indent onto contents entries and dedications too.
-- **`--sr1-search "^\s*\d+\s*$"`** is dropped. It would delete number-only chapter headings ("1", "2"), and in calibre 7 it never matches calibre's markup anyway. The cleanup step removes page numbers and running headers instead, using the PDF's layout. It removes only lines the PDF prints in a page's top or bottom margin, and only when they are page numbers or repeat across pages.
+- **`--sr1-search "^\s*\d+\s*$"`** is dropped. It would delete number-only chapter headings ("1", "2"), and in calibre 7 it never matches calibre's markup anyway. The cleanup step removes page numbers and running headers instead, using the PDF's layout. It removes only lines the PDF prints in a page's top or bottom margin, and only when they are page numbers, repeat on nearby pages, or repeat a heading or the book's title. So a running head that changes with each chapter or section is removed too, and never becomes a heading.
 - **`--level1-toc` / `--level2-toc`** are replaced by a contents the cleanup step writes itself. Every entry points at the chapter or section heading it names, not at a PDF page. Calibre is told to keep it as it is (`--no-chapters-in-toc --max-toc-links 0 --toc-threshold 0`).
 
 Also added:
 - **`--disable-markup-chapter-headings`** in the first pass. Calibre's chapter guessing turns plain contents lines into chapter headings.
 - **`--no-inline-toc`** in the second pass. Calibre 7 otherwise appends a "Table of Contents" page after the last page, which counts towards "time left in book". The "Document Outline" page calibre's PDF reader adds is deleted for the same reason.
-- **The PDF's own outline** is used for the chapter list when it has one that fits the text. Otherwise chapters are found from the PDF's fonts and the text's numbering. `report.json` → `structure.toc_source` says which.
+- **The PDF's own outline** is used for the chapter list when it has one that fits the text. It is read from the PDF itself: when a PDF has no outline, calibre makes up a contents list from its own guesses, and that list is ignored. Chapters the outline lacks are added from the text (`structure.chapters_added`). Without an outline, chapters are found from the PDF's fonts and the text's numbering. `report.json` → `structure.toc_source` says which.
 
 Tell the user about these differences the first time you run the skill.
 
@@ -101,7 +112,7 @@ File names use only letters, digits, spaces, `.`, `_` and `-`, in the form "Titl
 ### 4. Validate
 `pdf2azw3.py` already runs `scripts/validate.py`. To re-run it alone:
 ```bash
-python3 scripts/validate.py "out/<book>.azw3"
+python3 scripts/validate.py "out/<book>.azw3" --pdf "<book.pdf>"
 ```
 It checks:
 
@@ -122,6 +133,9 @@ It checks:
 | No screen holding only a label or title | from the start of the text on. WARN |
 | No generated outline or inline contents page | FAIL if one is found |
 | Chapter count matches the outline | WARN when the count differs from the PDF outline's (after merges this step explains) |
+| Headings and running heads | WARN when a heading's text is also printed in page margins and something went wrong: the running head is still in the text, became a second heading, or is the only place the PDF prints it. INFO when such running heads were all removed |
+| Chapter labels in the PDF have headings | WARN lists labels ("Chapter 4") that `pdftotext` finds on a line of their own but that have no heading in the book. INFO when the book prints none |
+| Front matter is at most 5% of the words | WARN when more comes before the start-reading point. Make sure no chapter is in there. A long foreword or a short book can cause it too |
 | Words: main text and back matter | INFO: word counts, and the back matter's share |
 | EPUBCheck | only with `--epub`: the EPUB has 0 errors and 0 warnings |
 
@@ -153,6 +167,7 @@ Send the AZW3 and the preview sheets with SendUserFile. Then tell the user, brie
 - **the structure**, from `report.json` → `structure`:
   - how many parts, chapters and sections were found
   - where they came from (`toc_source`: the PDF's outline, or detected from the layout)
+  - any `chapters_added`: chapters the PDF's outline lacked
   - any `unmatched_toc` entries: outline entries that match no heading and were left out of the contents
 - **where the book opens** (`start_reading`)
 - **the back-matter share** (`back_matter_share`, with `words`). For example: *"Notes and index are 18% of the text after the start, so Kindle's 'time left in book' will read about that much high."* Say it whenever the share is above about 5%.
@@ -172,7 +187,7 @@ Send the AZW3 and the preview sheets with SendUserFile. Then tell the user, brie
 | Time left in chapter | counts to the next chapter | counts to the next section |
 | Section navigation | from the linked printed contents page, or a generated "Contents" page in the front matter when the book prints none | Go To menu |
 
-The default is `chapters` because the available reports say the Kindle counts nested contents entries as chapter boundaries. That would make a section end the "chapter" countdown. The evidence is thin, so the device test in `docs/kindle-time-left.md` is the reference. Use `sections` when the user wants sections in the Go To menu more than an accurate chapter countdown, for example in a reference book. `report.json` → `structure.toc_depth` records the choice.
+The default is `chapters` because the available reports say the Kindle counts nested contents entries as chapter boundaries. That would make a section end the "chapter" countdown. The evidence is thin (see "How Kindle uses the structure"), and no test on a current Kindle has settled it. Use `sections` when the user wants sections in the Go To menu more than an accurate chapter countdown, for example in a reference book. `report.json` → `structure.toc_depth` records the choice.
 
 ## Troubleshooting
 
@@ -180,8 +195,10 @@ The default is `chapters` because the available reports say the Kindle counts ne
 |---|---|
 | Still one paragraph per line | Rerun with `--unwrap 0.2` or `0.1` |
 | Paragraphs run together, or headings merged into the text | Unwrap factor too low. Raise it, for example to `0.35` |
-| Page header or book title repeated through the text | It wasn't in a page margin, or didn't repeat often enough. Check `page_furniture_removed` in `report.json`. Adjust `MARGIN` in `pdflayout.py`, or add `--sr2-search "^\s*<Header Text>\s*$" --sr2-replace ""` to `TEXT_OPTS` in `pdf2azw3.py` for this run |
+| Page header or book title repeated through the text | It is printed outside the page margin zone, or it repeats too rarely and matches no heading. Check `page_furniture_removed` in `report.json`. Adjust `MARGIN` (or `CONSECUTIVE`) in `pdflayout.py`, or add `--sr2-search "^\s*<Header Text>\s*$" --sr2-replace ""` to `TEXT_OPTS` in `pdf2azw3.py` for this run |
 | Chapters not detected, or detected in the wrong place | Check `_work/headings.json`. Add the book's label word to `UNIT_WORDS`, or its heading name to `MAIN_NAMES`, `FRONT_NAMES` or `BACK_NAMES`, in `booklib.py`. Detection thresholds are in `detect_headings` in `structure.py` |
+| WARN on front matter, or a chapter label without a heading | A chapter was probably missed. Compare `_work/headings.json` with the PDF, then see the row above |
+| `structure.chapters_added` in the report | The PDF's outline lacked these chapters and the text has them. Check that each one is a real chapter |
 | `structure.outline_rejected` in the report | The PDF's outline listed far fewer chapters than the text has, so chapters were detected instead. Check the count |
 | Entries in `structure.unmatched_toc` | Those outline entries match no heading in the text. Check them against the PDF. Usually the outline is wrong |
 | A caption or quotation became a chapter | It was set in large type. `drop_captions` in `structure.py` removes sentence-like titles between numbered chapters. Extend it if the book needs it |

@@ -2,13 +2,15 @@
 # Smoke test on public-domain books from Project Gutenberg (not committed).
 # Each book is rendered to PDF by calibre (with page numbers and an outline), and
 # a second copy has the outline stripped by pdftocairo, so both modes are tested.
+# The three books are converted side by side.
 #   tools/run-in-docker.sh bash pdf-to-azw3/tests/smoke/gutenberg.sh [OUT]
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$HERE/../out/smoke}"
 mkdir -p "$OUT/dl"
 declare -A BOOKS=([1342]="pride-and-prejudice" [46]="a-christmas-carol" [84]="frankenstein")
-for id in "${!BOOKS[@]}"; do
+convert_book() {
+  local id=$1 name epub v
   name=${BOOKS[$id]}
   epub="$OUT/dl/$name.epub"
   [ -s "$epub" ] || curl -sfL -A "pdf-to-azw3-smoke-test" -o "$epub" "https://www.gutenberg.org/ebooks/$id.epub.noimages"
@@ -29,4 +31,6 @@ print(f"{sys.argv[2]:28} src={s['toc_source']:8} parts={s['parts']} chapters={s[
 for b in bad: print('     ', b)
 PY
   done
-done
+}
+for id in "${!BOOKS[@]}"; do convert_book "$id" & done
+wait

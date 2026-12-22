@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Structural checks on a finished book, opened back up as an EPUB.
 
-  python3 check_structure.py roundtrip.epub [--expect-top N] [--json]
+  python3 check_structure.py roundtrip.epub [--expect-top N] [--pdf book.pdf]
 
 validate.py runs this on the EPUB that calibre makes from the AZW3, so it sees
 what the Kindle file actually contains. Checks:
@@ -11,7 +11,12 @@ what the Kindle file actually contains. Checks:
   FAIL  no generated "Document Outline" or inline contents page after the text
   WARN  no screen holding only a chapter label or only a title
   WARN  top-level contents entries == the PDF outline's top-level entries (+ added units)
+  WARN  front matter (everything before the start-reading point) is at most 5% of the words
   INFO  words in front, main and back matter, and the back-matter share
+With --pdf, the book is also compared with the PDF it came from:
+  WARN  a heading that is also a running head is one heading, is printed in the body of a
+        page, and its running head is gone from the text
+  WARN  every chapter label pdftotext finds ("Chapter 4") has a heading
 Prints one line per check, then one JSON line.
 """
 import argparse
@@ -19,15 +24,18 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from booklib import HEADINGS, Book, classify, clean_space, is_label, norm, split_label, words  # noqa: E402
+from booklib import (HEADINGS, NUMBERED, Book, classify, clean_space, is_label, label_key, norm,  # noqa: E402
+                     number_value, split_label, words)
 
 OK, WARN, FAIL, INFO = 'ok', 'warn', 'fail', 'info'
+MAX_FRONT = 0.05
 
 
 def heading_for(el):
@@ -58,7 +66,130 @@ def label_keys(label):
     return {k for k in ks if k}
 
 
-def check(folder, expect_top=None):
+def heading_texts(h):
+    """A heading's whole text, label and title."""
+    return [t for t in [clean_space(h.get_text(' '))] + [clean_space(s.get_text(' ')) for s in h.find_all('span')] if t]
+
+
+def is_contents_line(el):
+    links = clean_space(' '.join(a.get_text() for a in el.find_all('a', href=True)))
+    return 'tocentry' in (el.get('class') or []) or bool(links) and links == clean_space(el.get_text())
+
+
+def check_running_heads(book, layout):
+    """Headings whose text the PDF also prints in page margins: is the book's heading the real
+    one, and are the running heads gone? Chapter titles as running heads are normal, so a
+    match alone is only reported."""
+    name = 'Headings and running heads'
+    margin, body, body_text = {}, set(), []
+    for page, lines in layout.pages.items():
+        for ln in lines:
+            keys = {norm(ln.text), norm(re.sub(r'\d+', '', ln.text))} | {norm(p) for p in ln.parts}
+            if ln.zone != 'body' and ln.size < 1.3 * (layout.body_size or 1):
+                for k in keys:
+                    if len(k) > 1:
+                        margin.setdefault(k, []).append((page, ln))
+            if not layout.is_furniture(ln):
+                body_text.append((norm(ln.text), ln))
+    for r in layout.runs:
+        body.add(norm(r.text))
+    body |= {k for k, ln in body_text if ln.zone == 'body'}
+    blocks = [b for d in book.docs if not book.is_cover_doc(d) for b in d.blocks()
+              if clean_space(b.get_text()) and not is_contents_line(b)]
+    alone = [norm(b.get_text()) for b in blocks if b.name not in HEADINGS]
+    pdf_all = ''.join(b for b, _ in body_text)
+    everything = '|'.join(norm(b.get_text()) for b in blocks)
+    heads = [h for h in blocks if h.name in HEADINGS]
+    seen, matched, bad = set(), 0, []
+    for h in heads:
+        hit = None
+        for t in heading_texts(h):
+            k = norm(t)
+            if k in margin and not re.fullmatch(r'\d+|[ivxlcdm]+', k):
+                hit = (t, k)
+        if hit is None or hit[1] in seen:
+            continue
+        t, k = hit
+        seen.add(k)
+        n_heads = sum(k in {norm(x) for x in heading_texts(o)} for o in heads)
+        shown = sum(k == b for b, _ in body_text)
+        others = [ln for _, ln in margin[k] if layout.is_furniture(ln)]
+        if not others and shown <= 1:
+            continue        # the opener itself, printed high on its page
+        matched += 1
+        if k not in body and not any(norm(x) in body for x in heading_texts(h)):
+            bad.append(f'{t[:50]!r} is only printed in page margins')
+        elif n_heads > max(1, shown):
+            bad.append(f'{t[:50]!r} is a heading {n_heads} times')
+        else:
+            stay = sum(a == k for a in alone) - max(0, shown - n_heads)
+            if len(k) >= 8:
+                # inside paragraphs too: more often in the book than the PDF prints it in its text
+                in_pdf = max(1, pdf_all.count(k))
+                stay = max(stay, everything.count(k) - in_pdf)
+            if stay > 0:
+                bad.append(f'running head {t[:50]!r} is still in the text ({stay}x)')
+    if bad:
+        return name, WARN, '; '.join(bad[:6])
+    return name, INFO if matched else OK, (f'{matched} headings are also running heads; the running heads are gone '
+                                           'from the text' if matched else 'no heading is also a running head')
+
+
+_PDF_LABEL = re.compile(rf'^(?P<label>{NUMBERED})\s*(?:[.:]?$|[:.\-–—]\s*(?-i:[^\W\d_a-z]).{{0,100}}$)', re.I)
+
+
+def pdf_labels(text):
+    """Distinct numbered labels ('Chapter 4', 'PART ONE') that stand on a line of their own in
+    pdftotext's output, contents pages left out. {key: label as printed}"""
+    out = {}
+    for page in text.split('\f'):
+        lines = [clean_space(x) for x in page.splitlines()]
+        found = {}
+        for i, line in enumerate(lines):
+            m = _PDF_LABEL.match(line)
+            # the last line of 'It is all in / Chapter 4.' is not a label: what comes before one is complete
+            if m and line[:1].isupper() and (i == 0 or not lines[i - 1] or lines[i - 1].isdigit() or
+                                             lines[i - 1].endswith(('.', '!', '?', '”', '"', '’'))):
+                found.setdefault(label_key(m.group('label')), m.group('label'))
+        if len(found) < 3 and not any(norm(x) in ('contents', 'tableofcontents') for x in lines):
+            for k, v in found.items():
+                out.setdefault(k, v)
+    out.pop('', None)
+    # 'Section 2' numbers part of a chapter, unless it is the only kind of label in the book
+    chapters = {k: v for k, v in out.items() if not k.startswith('section#')}
+    return chapters or out
+
+
+def check_labels(book, text):
+    name = 'Chapter labels in the PDF have headings'
+    want = pdf_labels(text)
+    if not want:
+        return name, INFO, 'the PDF prints no numbered labels such as "Chapter 1"'
+    have, numbers = set(), set()
+    for d in book.docs:
+        for h in (d.body.find_all(HEADINGS) if d.body else []):
+            for t in heading_texts(h):
+                m = re.match(rf'^{NUMBERED}\b', t, re.I)
+                have.add(label_key(m.group(0)) if m else '')
+                numbers.add(number_value(t))
+    # a running head 'Chapter 4' over a chapter headed just '4' is the same chapter
+    missing = [v for k, v in want.items() if k not in have and int(k.partition('#')[2]) not in numbers]
+    n = len(want)
+    return name, WARN if missing else OK, f'{n - len(missing)} of {n} labels found by pdftotext have a heading' + (
+        '; missing: ' + ', '.join(missing[:10]) if missing else '')
+
+
+def check_against_pdf(book, pdf):
+    try:
+        from pdflayout import Layout
+        layout = Layout(pdf, title=book.title())
+        text = subprocess.run(['pdftotext', pdf, '-'], capture_output=True).stdout.decode('utf-8', 'replace')
+    except OSError as e:
+        return [('Comparison with the PDF', INFO, f'skipped, poppler is not available ({e})')]
+    return [check_running_heads(book, layout), check_labels(book, text)]
+
+
+def check(folder, expect_top=None, pdf=None):
     book = Book(folder)
     results = []
     ncx_dir = os.path.dirname(book.ncx_href or '')
@@ -149,7 +280,17 @@ def check(folder, expect_top=None):
         results.append(('Chapter count matches the outline', OK if top == expect_top else WARN,
                         f'{top} top-level entries, outline has {expect_top}'))
 
+    if pdf:
+        results += check_against_pdf(book, pdf)
+
     # matter
+    before = sum(words(b.get_text(' ')) for d in book.docs[:start_idx or 0] if not book.is_cover_doc(d)
+                 for b in d.blocks())
+    everything = sum(words(b.get_text(' ')) for d in book.docs if not book.is_cover_doc(d) for b in d.blocks())
+    front_share = before / everything if everything else 0.0
+    results.append((f'Front matter is at most {MAX_FRONT:.0%} of the words', WARN if front_share > MAX_FRONT else OK,
+                    f'{before} of {everything} words ({front_share:.1%}) come before the start' + (
+                        ': check that no chapter is among them' if front_share > MAX_FRONT else '')))
     counts = {'front': 0, 'main': 0, 'back': 0}
     cur = 'front'   # anything before the first chapter-level heading
     for d in book.docs:
@@ -171,6 +312,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('epub')
     ap.add_argument('--expect-top', type=int)
+    ap.add_argument('--pdf', help='the PDF the book was made from')
     a = ap.parse_args()
     tmp = tempfile.mkdtemp()
     try:
@@ -180,7 +322,7 @@ def main():
             with zipfile.ZipFile(a.epub) as z:
                 z.extractall(tmp)
             folder = tmp
-        results, counts, share = check(folder, a.expect_top)
+        results, counts, share = check(folder, a.expect_top, a.pdf)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     mark = {OK: 'PASS', WARN: 'WARN', FAIL: 'FAIL', INFO: 'INFO'}

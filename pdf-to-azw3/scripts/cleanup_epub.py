@@ -1,7 +1,7 @@
 """Repair what a PDF leaves behind in a calibre-converted EPUB (unzipped folder),
 and give it a correct structure.
 
-  python3 cleanup_epub.py <unzipped-epub-dir> [--pdf input.pdf] [--language en]
+  python3 cleanup_epub.py <unzipped-epub-dir> [--pdf input.pdf] [--title T] [--language en]
                           [--toc-depth chapters|sections]
 
 The book is handled as one sequence of blocks in spine order, across the files
@@ -81,7 +81,8 @@ def merge_page_breaks(book, display, stats):
     """Join paragraphs split at a page break or a calibre file split. Works on the
     whole spine-ordered sequence, so the two halves may be in different files."""
     seq = structure.Seq(book)
-    ps = [e for e in seq.els if not structure.is_figure(e)]
+    # an anchor left loose between two blocks doesn't separate them
+    ps = [e for e in seq.els if not structure.is_figure(e) and (e.name != 'a' or clean_space(e.get_text()))]
     figs_between = {}
     last = None
     for e in seq.els:
@@ -165,14 +166,14 @@ def drop_empty(book):
                 p.decompose()
 
 
-def run(folder, pdf=None, language='en', toc_depth='chapters'):
+def run(folder, pdf=None, language='en', toc_depth='chapters', title=None):
     stats = {}
     book = Book(folder)
     layout = None
     if pdf:
         try:
             from pdflayout import Layout
-            layout = Layout(pdf)
+            layout = Layout(pdf, title=title or book.title())
             stats['body_font_size'] = layout.body_size
         except (OSError, FileNotFoundError) as e:
             stats['layout_error'] = str(e)
@@ -182,7 +183,8 @@ def run(folder, pdf=None, language='en', toc_depth='chapters'):
     display = structure.split_glued_runs(book, layout, stats)
     merge_page_breaks(book, display, stats)
     drop_empty(book)
-    headings, nav, first_main = structure.build_structure(book, layout, display, stats, toc_depth)
+    headings, nav, first_main = structure.build_structure(book, layout, display, stats, toc_depth,
+                                                             has_pdf=bool(pdf))
     small_repairs(book, stats, first_main)
     counts, share = structure.word_counts(book, headings)
     stats['words'] = counts
@@ -203,10 +205,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('folder')
     ap.add_argument('--pdf')
+    ap.add_argument('--title', help="the book's title, to recognise it as a running head")
     ap.add_argument('--language', default='en')
     ap.add_argument('--toc-depth', default='chapters', choices=['chapters', 'sections'])
     a = ap.parse_args()
-    print(json.dumps(run(a.folder, a.pdf, a.language, a.toc_depth)))
+    print(json.dumps(run(a.folder, a.pdf, a.language, a.toc_depth, a.title)))
 
 
 if __name__ == '__main__':

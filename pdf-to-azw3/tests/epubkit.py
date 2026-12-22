@@ -49,3 +49,31 @@ def body_text(n=60, start='The'):
     words = ('river lantern ledger harbour orchard compass winter bridge market kettle letter storm garden '
              'archive workshop window').split()
     return start + ' ' + ' '.join(words[i % len(words)] for i in range(n)) + '.'
+
+
+def layout_xml(pages, outline=''):
+    """`pdftohtml -xml` output. pages: [[(text, top, size, bold)]] on 600x800 pages, body text in size 11.
+    Lines are centred when shorter than 60 characters. outline: '<item page="2">…</item>' markup."""
+    fonts, body = {}, ''
+    for n, lines in enumerate(pages, 1):
+        texts = ''
+        for text, top, size, bold in lines:
+            fid = fonts.setdefault((size, bold), len(fonts))
+            width = min(480, int(len(text) * size * 0.45))
+            left = 60 if len(text) > 60 else int(300 - width / 2)
+            inner = f'<b>{text}</b>' if bold else text
+            texts += f'<text top="{top}" left="{left}" width="{width}" height="{size + 2}" font="{fid}">{inner}</text>'
+        body += f'<page number="{n}" height="800" width="600">@FONTS{n}@{texts}</page>'
+    specs = ''.join(f'<fontspec id="{i}" size="{s}" family="{"Times-Bold" if b else "Times"}" color="#000"/>'
+                    for (s, b), i in fonts.items())
+    body = body.replace('@FONTS1@', specs)
+    for n in range(2, len(pages) + 1):
+        body = body.replace(f'@FONTS{n}@', '')
+    if outline:
+        body += f'<outline>{outline}</outline>'
+    return f'<?xml version="1.0" encoding="UTF-8"?><pdf2xml>{body}</pdf2xml>'.encode()
+
+
+def text_lines(n=12, top=120):
+    """n full-width lines of body text for layout_xml()."""
+    return [(body_text(14, f'Line {k} of the')[:90].ljust(70, 'x'), top + 16 * k, 11, False) for k in range(n)]

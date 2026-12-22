@@ -16,6 +16,12 @@ Layouts covered:
   chapter-words      no outline; "Chapter One"; foreword, preface; printed contents
                      with dot leaders; appendix, about the author, also by
   number-only        no outline; chapters numbered "1", "2" only; footer page numbers
+  heads-chapter      no outline; the running head is the chapter's title (none on openers);
+                     one chapter so short that its running head is printed only once
+  heads-section      outline; the running head is the current section's title
+  heads-alternate    no outline; book title on left pages, chapter title on right,
+                     with the page number on the same line
+  outline-gap        an outline that lacks one numbered chapter and the appendix
 """
 import os
 import random
@@ -27,6 +33,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+OPENER = object()
 
 ST = {
     'body': ParagraphStyle('body', fontName='Times-Roman', fontSize=11, leading=15, spaceAfter=7, firstLineIndent=12),
@@ -70,8 +77,16 @@ def para(r, n=None):
 
 class Doc(SimpleDocTemplate):
     """Adds a PDF outline entry for every flowable that carries `outline = (title, level)`."""
+    head = None
 
     def afterFlowable(self, fl):
+        if getattr(self, 'record', None) is not None:
+            # the page's running head: the heading in force at its start; opener pages have none
+            if getattr(fl, 'opener', False):
+                self.record[self.page] = OPENER
+            else:
+                self.record.setdefault(self.page, self.head)
+            self.head = getattr(fl, 'head', None) or self.head
         o = getattr(fl, 'outline', None)
         if o and self.use_outline:
             key = f'o{id(fl)}'
@@ -169,6 +184,45 @@ FIXTURES = {
             chapter('3', None, [], style='number', paras=6),
             chapter('4', None, [], style='number', paras=5),
         ]),
+    'heads-chapter': dict(
+        outline=False, page_numbers=True, running_heads='chapter',
+        units=[
+            dict(kind='front', body='title'),
+            chapter('CHAPTER 1', 'The Salt Road', ['A ledger of tides', 'Nobody counts the gulls'], paras=14),
+            chapter('CHAPTER 2', 'Ash', [], paras=7),
+            chapter('CHAPTER 3', 'What the Ferry Carried', ['Crossing'], paras=14),
+            chapter('CHAPTER 4', 'Kettles and Clocks', [], paras=14),
+            back('NOTES', 'notes'),
+        ]),
+    'heads-section': dict(
+        outline=True, page_numbers=True, running_heads='section',
+        units=[
+            dict(kind='front', body='title'),
+            chapter('CHAPTER 1', 'Orchard Weather', ['Frost', 'The late harvest', 'Smoke over the hill'], paras=10),
+            chapter('CHAPTER 2', 'The Quiet Workshop', ['Paper weather', 'Why the bell was late'], paras=10),
+            chapter('CHAPTER 3', 'A Patient Bridge', ['The second crossing'], paras=10),
+            back('INDEX', 'index'),
+        ]),
+    'heads-alternate': dict(
+        outline=False, page_numbers=False, running_heads='alternate',
+        units=[
+            dict(kind='front', body='title'),
+            chapter(None, 'The Long Harbour', [], style='title-only', paras=16),
+            chapter(None, 'A Winter of Borrowed Lanterns', [], style='title-only', paras=16),
+            chapter(None, 'The Restless Market', [], style='title-only', paras=16),
+            chapter(None, 'Homecoming', [], style='title-only', paras=9),
+        ]),
+    'outline-gap': dict(
+        outline=True, page_numbers=True, outline_omits=('CHAPTER 2', 'APPENDIX'),
+        units=[
+            dict(kind='front', body='title'),
+            chapter('CHAPTER 1', 'The Salt Road', ['A ledger of tides']),
+            chapter('CHAPTER 2', 'Lanterns in the Archive', []),
+            chapter('CHAPTER 3', 'What the Ferry Carried', ['Crossing']),
+            chapter('CHAPTER 4', 'Kettles and Clocks', []),
+            back('APPENDIX', 'text'),
+            back('INDEX', 'index'),
+        ]),
 }
 
 for _spec in FIXTURES.values():
@@ -217,18 +271,27 @@ def expected(name):
         'front_units': sum(u['kind'] == 'front' for u in units),
         'outline': spec['outline'],
         'outline_top': sum(1 for u, lv in zip(units, levels(units)) if lv == 0),
+        'chapters_added': sum(u.get('label') in spec.get('outline_omits', ()) for u in units),
         'title_only': sum(u.get('style') == 'title-only' for u in units),
     }
 
 
 def build(name, out_dir):
+    heads = {}
+    if FIXTURES[name].get('running_heads'):
+        _build(name, out_dir, None, heads)      # first pass: which heading each page is under
+    return _build(name, out_dir, heads, None)
+
+
+def _build(name, out_dir, heads, record):
     spec = FIXTURES[name]
     r = random.Random(name)
     s = []
     title = name.replace('-', ' ').title()
     for u, lvl in zip(spec['units'], levels(spec['units'])):
         body = u.get('body', 'text')
-        ol = (unit_label(u), lvl) if spec['outline'] else None
+        ol = (unit_label(u), lvl) if spec['outline'] and u['label'] not in spec.get('outline_omits', ()) else None
+        first = len(s)
         if body == 'title':
             s += [P(title, 'title'), P('R. Q. Fixture', 'author'), PageBreak()]
             continue
@@ -284,8 +347,10 @@ def build(name, out_dir):
                 s.append(P(para(r), 'body'))
             for sec in u['sections']:
                 s.append(P(sec, 'section', (sec, lvl + 1) if spec['outline'] else None))
-                for _ in range(3):
+                s[-1].head = sec
+                for _ in range(8 if spec.get('running_heads') else 3):
                     s.append(P(para(r), 'body'))
+        s[first].head, s[first].opener = u['title'] or u['label'], True
         s.append(PageBreak())
     path = os.path.join(out_dir, f'{name}.pdf')
 
@@ -293,10 +358,22 @@ def build(name, out_dir):
         if spec.get('page_numbers') and doc.page > 1:
             canvas.setFont('Times-Roman', 9)
             canvas.drawCentredString(A5[0] / 2, 10 * mm, str(doc.page))
+        kind, h = spec.get('running_heads'), (heads or {}).get(doc.page)
+        if not h or h == OPENER:
+            return
+        if kind == 'alternate':
+            # the page number at the outer edge, on the same line
+            h, x = (title.upper(), 18 * mm) if doc.page % 2 == 0 else (h, A5[0] - 22 * mm)
+            canvas.setFont('Times-Roman', 9)
+            canvas.drawString(x, A5[1] - 11 * mm, str(doc.page))
+        canvas.setFont('Times-Italic', 9)
+        canvas.drawCentredString(A5[0] / 2, A5[1] - 11 * mm, h)
 
-    doc = Doc(path, pagesize=A5, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=16 * mm,
+    doc = Doc(path, pagesize=A5, leftMargin=16 * mm, rightMargin=16 * mm,
+              topMargin=(21 if spec.get('running_heads') else 16) * mm,
               bottomMargin=18 * mm, title=title, author='R. Q. Fixture')
     doc.use_outline = spec['outline']
+    doc.record = record
     doc.build(s, onFirstPage=footer, onLaterPages=footer)
     return path
 

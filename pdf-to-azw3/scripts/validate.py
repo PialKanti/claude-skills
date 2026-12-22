@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate a Kindle AZW3 (and optionally an EPUB) before it goes on a device.
 
-  python3 validate.py book.azw3 [book.epub] [--expect-top N]
+  python3 validate.py book.azw3 [book.epub] [--expect-top N] [--pdf book.pdf]
 
 AZW3 checks (from calibre's MOBI inspector):
   KF8 format (file version 8), no DRM/encryption, CDE type EBOK (shows under
@@ -11,7 +11,9 @@ Content check: the AZW3 is opened back into an EPUB and run through calibre's
   book checker (broken links, bad markup, loose text, missing files).
 Structure check (check_structure.py, on the same EPUB): contents entries on
   their headings, chapter titles, lone label/title screens, generated pages,
-  chapter count, and the words in front, main and back matter.
+  chapter count, front-matter share, and the words in front, main and back matter.
+  With --pdf also: running heads left in the text or taken for headings, and chapter
+  labels the PDF prints that have no heading.
 EPUB check: EPUBCheck, the standard validator (what Send to Kindle expects).
 
 Prints a human summary, then one JSON line with the results.
@@ -98,13 +100,15 @@ def check_content(path, tmp):
     return ('Content check (calibre)', status, detail)
 
 
-def check_structure(tmp, expect_top=None):
+def check_structure(tmp, expect_top=None, pdf=None):
     rt = os.path.join(tmp, 'roundtrip.epub')
     if not os.path.exists(rt):
         return [('Structure check', FAIL, 'could not open the book for checking')], None
     cmd = [sys.executable, os.path.join(HERE, 'check_structure.py'), rt]
     if expect_top is not None:
         cmd += ['--expect-top', str(expect_top)]
+    if pdf:
+        cmd += ['--pdf', os.path.abspath(pdf)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     try:
         data = json.loads(r.stdout.strip().splitlines()[-1])
@@ -139,10 +143,11 @@ def main():
     ap.add_argument('azw3')
     ap.add_argument('epub', nargs='?')
     ap.add_argument('--expect-top', type=int, help="top-level contents entries expected (from the PDF outline)")
+    ap.add_argument('--pdf', help='the PDF it was made from, to compare chapters and running heads')
     a = ap.parse_args()
     results, tmp = check_azw3(a.azw3)
     results.append(check_content(a.azw3, tmp))
-    structure, data = check_structure(tmp, a.expect_top)
+    structure, data = check_structure(tmp, a.expect_top, a.pdf)
     results += structure
     if a.epub:
         results.append(check_epub(a.epub))

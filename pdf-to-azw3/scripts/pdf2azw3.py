@@ -205,13 +205,13 @@ def main():
     with zipfile.ZipFile(stage) as z:
         z.extractall(sdir)
     r = run([sys.executable, os.path.join(HERE, 'cleanup_epub.py'), sdir, '--language', a.language,
-             '--pdf', pdf, '--toc-depth', a.toc_depth])
+             '--pdf', pdf, '--title', title, '--toc-depth', a.toc_depth])
     cleanup = json.loads(r.stdout.strip().splitlines()[-1])
     headings = cleanup.pop('headings', [])
     keys = ['toc_source', 'toc_depth', 'parts', 'chapters', 'sections', 'outline_entries', 'outline_top',
             'unmatched_toc', 'toc_lines_linked', 'toc_lines_unmatched', 'contents_page_generated',
             'expected_top', 'start_reading', 'words', 'back_matter_share', 'generated_pages_removed',
-            'outline_rejected']
+            'outline_rejected', 'chapters_added']
     report['structure'] = {k: cleanup.pop(k) for k in keys if k in cleanup}
     report['structure'].setdefault('unmatched_toc', [])
     report['structure']['generated_pages_removed'] = report['structure'].get('generated_pages_removed', 0)
@@ -267,9 +267,9 @@ def main():
         report['epub'] = epub
 
     # 4. Validate
-    vcmd = [sys.executable, os.path.join(HERE, 'validate.py'), azw3]
+    vcmd = [sys.executable, os.path.join(HERE, 'validate.py'), azw3, '--pdf', pdf]
     if report.get('epub'):
-        vcmd.append(report['epub'])
+        vcmd.insert(3, report['epub'])
     if report['structure'].get('expected_top'):
         vcmd += ['--expect-top', str(report['structure']['expected_top'])]
     r = subprocess.run(vcmd, capture_output=True, text=True)

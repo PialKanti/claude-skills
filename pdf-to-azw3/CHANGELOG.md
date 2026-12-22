@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0.1 — 2026-12-22
+
+Fixes four bugs that gave wrong chapters while every check passed.
+
+### Fixed
+- **A PDF without an outline could lose chapters.** calibre's guessed contents were taken for the PDF's outline, so a book could open at Chapter Two. The outline is now read from the PDF itself. Chapters that a real outline lacks are added from the text (`structure.chapters_added`).
+- **Number-only and title-only chapters were missed** after a page number or running head was removed at the end of a calibre file. The page anchor it carried was left between blocks and ignored. Anchors now move to the next block in reading order, across files.
+- **Running heads that change with the chapter or section stayed in the text**, split paragraphs and could become headings. A margin line is now also removed when it repeats on three pages in a row (or every second page), or repeats a heading, an outline label or the book's title. Heads glued into a paragraph at a page break are cut out.
+- **A Part could take the next chapter's numeral as its title** ("PART ONE: I"). A Part no longer takes another entry's heading, and a chapter label or bare number is never a title.
+
+### Added
+- Three checks, all warnings: running heads left in the text or taken for headings, chapter labels in the PDF without a heading, and front matter over 5% of the words. `validate.py` takes `--pdf` for the first two.
+- `SKILL.md` summarises the evidence on Kindle's "time left", because `docs/` is not packaged.
+
+### Changed
+- The cleanup step is much faster on long books (about 2 seconds instead of 40 for *A Christmas Carol*).
+
+### Development
+- Nine more fixture PDFs and unit tests for each bug and check. The end-to-end conversions and the Gutenberg books run side by side.
+
 ## 2.0.0 — 2026-12-22
 
 Chapters, contents navigation and Kindle's "time left" are now right for any text PDF, by general rules tested on several layouts.

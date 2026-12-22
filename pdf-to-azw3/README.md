@@ -116,6 +116,9 @@ out/
 | No screen holding only a label or title | warning only |
 | No generated outline or inline contents page | calibre's extra pages are gone |
 | Chapter count matches the outline | warning only |
+| Headings and running heads | warning only: a running head is still in the text or became a heading |
+| Chapter labels in the PDF have headings | warning only: a printed "Chapter 4" has no heading |
+| Front matter is at most 5% of the words | warning only: a chapter may have been taken for front matter |
 | Words | front, main and back matter, and the back matter's share |
 | EPUBCheck | with `--epub` only: 0 errors and 0 warnings |
 
@@ -173,6 +176,6 @@ tools/run-in-docker.sh python3 -m pytest pdf-to-azw3/tests -q      # from the re
 tools/run-in-docker.sh bash pdf-to-azw3/tests/smoke/gutenberg.sh    # downloads 3 public-domain books
 ```
 
-The end-to-end tests build five fixture PDFs with reportlab (outline with nested sections, title-only chapters without an outline, Roman-numbered parts, "Chapter One" words with front and back matter, number-only chapters) and check each conversion's structure. Locally, install `pytest` and `reportlab` too.
+The end-to-end tests build 14 fixture PDFs with reportlab and check each conversion's structure. `tests/fixtures/make_fixtures.py` covers different layouts: with and without an outline, parts, title-only and number-only chapters, running heads that change by chapter, section or page side, and an outline that lacks chapters. `tests/fixtures/review_fixtures.py` has the five books that showed the bugs fixed in 2.0.1. Locally, install `pytest` and `reportlab` too.
 
 Only convert books you own, for your own reading.
